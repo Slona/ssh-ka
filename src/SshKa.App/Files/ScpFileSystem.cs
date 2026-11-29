@@ -22,6 +22,9 @@ public sealed partial class ScpFileSystem : IRemoteFileSystem
         // имена файлов попадают в команду scp на сервере, поэтому пути обязательно экранируются
         _scp = new ScpClient(exec.ConnectionInfo, RemotePathTransformation.ShellQuote);
         HostKeyVerifier.Attach(_scp);
+        // своё TCP-соединение, между передачами оно молчит: без служебных пакетов NAT закрывает канал
+        _scp.KeepAliveInterval = TimeSpan.FromSeconds(30);
+        HostKeyVerifier.Attach(_scp);
     }
 
     public Task ConnectAsync() => Task.Run(_scp.Connect);

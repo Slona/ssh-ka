@@ -43,6 +43,9 @@ public static class TerminalFactory
         terminal.AddHandler(InputElement.KeyDownEvent, OnEscapeKey, RoutingStrategies.Tunnel);
         // ввод с клавиатуры возвращает экран вниз, если пользователь прокрутил историю вверх
         terminal.AddHandler(InputElement.KeyDownEvent, OnKeyScrollToBottom, RoutingStrategies.Tunnel);
+        // Ctrl+C и Ctrl+Shift+C при наличии выделения копируем сами (с обрезкой хвостовых пробелов),
+        // иначе контрол скопирует строки целиком, вместе с пустыми клетками справа
+        terminal.AddHandler(InputElement.KeyDownEvent, OnCopyKey, RoutingStrategies.Tunnel);
         TrackSelection(terminal);
         terminal.AddHandler(InputElement.KeyUpEvent, OnEscapeKey, RoutingStrategies.Tunnel);
         return terminal;
@@ -110,7 +113,17 @@ public static class TerminalFactory
     {
         try
         {
-            await terminal.CopyAsync();
+            // Контрол кладёт в буфер выделенные строки целиком, вместе с пустыми клетками-заполнителями
+            // справа от текста; собираем текст сами, оставляя только существующие символы.
+            var text = GetSelectionText(terminal);
+            if (text is not null)
+            {
+                if (text.Length > 0) await SetClipboardTextAsync(terminal, text);
+            }
+            else
+            {
+                await terminal.CopyAsync(); // не удалось прочитать выделение напрямую — как раньше
+            }
             if (OperatingSystem.IsWindows() && terminal.Terminal.Selection.HasSelection && Sequences.TryGetValue(terminal, out var sequence))
                 sequence[0] = GetClipboardSequenceNumber();
         }
@@ -118,6 +131,53 @@ public static class TerminalFactory
         {
             // буфер занят другой программой: выделение остаётся, копирование можно повторить
         }
+    }
+
+    private static async Task SetClipboardTextAsync(TerminalControl terminal, string text)
+    {
+        var clipboard = TopLevel.GetTopLevel(terminal)?.Clipboard;
+        if (clipboard is null) return;
+        await clipboard.SetTextAsync(text.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", "\r\n"));
+    }
+
+    /// <summary>
+    /// Текст выделения без хвостовых пробелов-заполнителей (как в PuTTY): строки, кончающиеся раньше края
+    /// экрана, копируются до последнего символа. null — выделения нет или терминал ещё не готов.
+    /// </summary>
+    private static string? GetSelectionText(TerminalControl terminal)
+    {
+        var selection = terminal.Terminal.Selection;
+        if (!selection.HasSelection || !selection.TryGetSelection(out var range)) return null;
+        var buffer = terminal.Terminal.Buffer;
+        var text = new System.Text.StringBuilder();
+        for (var i = range.StartY; i <= range.EndY; i++)
+        {
+            if (i < 0 || i >= buffer.Lines.Length) continue;
+            var line = buffer.Lines[i];
+            if (line is null || !range.TryGetRowSpan(i, terminal.Terminal.Cols, out var startX, out var endX)) continue;
+            text.Append(line.TranslateToString(trimRight: true, startX, endX + 1));
+            var next = i + 1 < buffer.Lines.Length ? buffer.Lines[i + 1] : null;
+            if (i < range.EndY && (next is null || !next.IsWrapped))
+                text.Append('\n');
+        }
+        return text.ToString();
+    }
+
+    private static void OnCopyKey(object? sender, KeyEventArgs e)
+    {
+        if (sender is not TerminalControl terminal) return;
+        if (e.Key != Key.C) return;
+        if (e.KeyModifiers is not (KeyModifiers.Control or KeyModifiers.Control | KeyModifiers.Shift)) return;
+        try
+        {
+            if (!terminal.Terminal.Selection.HasSelection) return; // без выделения контрол отправит ^C, как обычно
+        }
+        catch
+        {
+            return; // терминал ещё не готов
+        }
+        e.Handled = true;
+        _ = CopySelectionAsync(terminal);
     }
 
     private static void OnEscapeKey(object? sender, KeyEventArgs e)

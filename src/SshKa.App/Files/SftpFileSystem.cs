@@ -17,6 +17,9 @@ public sealed class SftpFileSystem : IRemoteFileSystem
         _client = new SftpClient(info);
         _exec = exec;
         HostKeyVerifier.Attach(_client);
+        // Это отдельное TCP-соединение, которое молчит, пока пользователь работает в консоли: без служебных
+        // пакетов NAT и межсетевые экраны закрывают простаивающий канал, и панель отваливалась, хотя сеанс жив
+        _client.KeepAliveInterval = TimeSpan.FromSeconds(30);
     }
 
     public Task ConnectAsync() => Task.Run(_client.Connect);

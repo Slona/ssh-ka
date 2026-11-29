@@ -109,6 +109,8 @@ public partial class FilePanel : UserControl
     /// <summary>Подключает панель к открытому SSH-соединению.</summary>
     public async void Attach(SshShellConnection conn, SessionPoller poller)
     {
+        // сеанс перезапущен: клиент прошлого сеанса, если уцелел, больше не годится
+        await ForgetFsAsync();
         _fsFactory = async protocol =>
         {
             IRemoteFileSystem fs = protocol == TransferProtocol.Sftp
@@ -169,6 +171,25 @@ public partial class FilePanel : UserControl
         }
     }
 
+    /// <summary>Убирает файловую систему с мёртвым транспортным уровнем: следующий заход создаст свежего клиента.</summary>
+    private async Task ForgetFsAsync()
+    {
+        await _fsGate.WaitAsync();
+        try { _fs?.Dispose(); _fs = null; }
+        finally { _fsGate.Release(); }
+    }
+
+    /// <summary>
+    /// Обрыв транспортного уровня: клиент не подключён («Client not connected»), сокет закрыт или сервер молчит.
+    /// Клиент панели — отдельное соединение, которое могло умереть, пока сеанс в консоли продолжал работать.
+    /// </summary>
+    private static bool IsConnectionError(Exception ex) => ex is
+        Renci.SshNet.Common.SshConnectionException
+        or Renci.SshNet.Common.SshOperationTimeoutException
+        or System.Net.Sockets.SocketException
+        or ObjectDisposedException
+        or IOException;
+
     /// <summary>Открывает каталог; null — домашний каталог.</summary>
     private async Task NavigateAsync(string? path)
     {
@@ -177,10 +198,7 @@ public partial class FilePanel : UserControl
         try
         {
             Status.Text = Loc.T("Загрузка…");
-            var fs = await GetFsAsync();
-            if (navigation != _navigation) return; // пока создавался клиент, начали другую навигацию
-            var target = path ?? await fs.HomeAsync();
-            var entries = await fs.ListAsync(target);
+            var (target, entries) = await ListAsyncWithReconnect(path);
             if (navigation != _navigation) return; // пока листался каталог, начали другую навигацию
 
             _current = entries.ToList();
@@ -194,6 +212,24 @@ public partial class FilePanel : UserControl
             if (navigation != _navigation) return; // ошибки устаревшей навигации не показываем
             Status.Text = Loc.F("Ошибка: {0}", ex.Message);
             PathBox.Text = _path;
+        }
+    }
+
+    /// <summary>Список каталога; при обрыве транспорта один раз переподключается и пробует снова.</summary>
+    private async Task<(string Target, IReadOnlyList<RemoteEntry> Entries)> ListAsyncWithReconnect(string? path)
+    {
+        var fs = await GetFsAsync();
+        try
+        {
+            var target = path ?? await fs.HomeAsync();
+            return (target, await fs.ListAsync(target));
+        }
+        catch (Exception ex) when (IsConnectionError(ex))
+        {
+            await ForgetFsAsync();
+            fs = await GetFsAsync(); // новый клиент — панель переподключилась сама
+            var target = path ?? await fs.HomeAsync();
+            return (target, await fs.ListAsync(target));
         }
     }
 
@@ -241,9 +277,7 @@ public partial class FilePanel : UserControl
 
         // следующее обращение создаст файловую систему нужного протокола; блокируем, чтобы параллельная
         // навигация не вернула уже созданного клиента старого протокола
-        await _fsGate.WaitAsync();
-        try { _fs?.Dispose(); _fs = null; }
-        finally { _fsGate.Release(); }
+        await ForgetFsAsync();
         await NavigateAsync(_path);
     }
 
@@ -355,11 +389,13 @@ public partial class FilePanel : UserControl
             {
                 Status.Text = $"{Loc.T(title)}: {Loc.T("отменено")}";
                 // канал, из которого оборвали передачу, начинаем заново
-                _fs?.Dispose();
-                _fs = null;
+                await ForgetFsAsync();
             }
             else
             {
+                // передача умерла вместе с соединением: клиент больше ни на что не годится,
+                // следующая навигация или передача переподключится сама
+                if (IsConnectionError(ex)) await ForgetFsAsync();
                 Status.Text = Loc.F("Ошибка: {0}", ex.Message);
             }
         }
