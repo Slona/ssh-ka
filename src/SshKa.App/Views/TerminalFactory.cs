@@ -11,7 +11,7 @@ using SshKa.App.Storage;
 
 namespace SshKa.App.Views;
 
-/// <summary>Создание и настройка терминалов: шрифт, отступ от края, копирование выделенного.</summary>
+/// <summary>Создание и настройка терминалов: шрифт, отступ от края, копирование выделенного, вставка.</summary>
 public static class TerminalFactory
 {
     private static readonly IBrush Back = new SolidColorBrush(Color.Parse("#0C0C0C"));
@@ -46,6 +46,10 @@ public static class TerminalFactory
         // Ctrl+C и Ctrl+Shift+C при наличии выделения копируем сами (с обрезкой хвостовых пробелов),
         // иначе контрол скопирует строки целиком, вместе с пустыми клетками справа
         terminal.AddHandler(InputElement.KeyDownEvent, OnCopyKey, RoutingStrategies.Tunnel);
+        // Ctrl+Shift+V и Shift+Insert вставляем сами: встроенная вставка контрола шлёт текст буфера
+        // как есть, а строки в буфере Windows кончаются на \r\n — сервер понимает CR и LF как два
+        // Enter, и многострочная команда обрывается после первой строки
+        terminal.AddHandler(InputElement.KeyDownEvent, OnPasteKey, RoutingStrategies.Tunnel);
         TrackSelection(terminal);
         terminal.AddHandler(InputElement.KeyUpEvent, OnEscapeKey, RoutingStrategies.Tunnel);
         return terminal;
@@ -204,6 +208,20 @@ public static class TerminalFactory
         _ = PasteAsync(terminal);
     }
 
+    private static void OnPasteKey(object? sender, KeyEventArgs e)
+    {
+        if (sender is not TerminalControl terminal) return;
+        var paste = e.Key switch
+        {
+            Key.V => e.KeyModifiers == (KeyModifiers.Control | KeyModifiers.Shift),
+            Key.Insert => e.KeyModifiers == KeyModifiers.Shift,
+            _ => false,
+        };
+        if (!paste) return;
+        e.Handled = true;
+        _ = PasteAsync(terminal);
+    }
+
     /// <summary>
     /// Вставка из буфера обмена. Буфер Windows может быть на мгновение занят другой программой (или нашим же
     /// копированием выделенного), поэтому при сбое пробуем ещё раз, а в конце вставляем текст напрямую.
@@ -212,12 +230,15 @@ public static class TerminalFactory
     private static async Task PasteAsync(TerminalControl terminal)
     {
         Exception? last = null;
+        string? text = null;
         for (var attempt = 0; attempt < 4; attempt++)
         {
             try
             {
-                await terminal.PasteAsync();
-                return;
+                var clipboard = TopLevel.GetTopLevel(terminal)?.Clipboard;
+                text = clipboard is null ? null : await clipboard.TryGetTextAsync();
+                last = null;
+                break;
             }
             catch (Exception ex)
             {
@@ -226,17 +247,32 @@ public static class TerminalFactory
             }
         }
 
+        if (string.IsNullOrEmpty(text))
+        {
+            LogPasteFailure(last); // пустой буфер — не сбой, в журнал не пишем
+            return;
+        }
+
         try
         {
-            var clipboard = TopLevel.GetTopLevel(terminal)?.Clipboard;
-            var text = clipboard is null ? null : await clipboard.TryGetTextAsync();
-            if (!string.IsNullOrEmpty(text)) await terminal.SendInputAsync(text.Replace("\r\n", "\r").Replace('\n', '\r'));
+            // Paste() ядра терминала готовит текст к вставке как надо: \r\n и \n из буфера Windows
+            // превращает в \r (один Enter на строку — иначе после «\» в конце строки приходит второй
+            // Enter и команда обрывается, а её продолжение съедает запущенная программа), выбрасывает
+            // посторонние control-символы, а при включённом на сервере bracketed paste обрамляет 200~/201~
+            terminal.Terminal.Paste(text);
         }
-        catch (Exception ex)
+        catch
         {
-            last = ex;
+            // запасной путь — ввод напрямую, тоже с переводом строк в \r
+            try
+            {
+                await terminal.SendInputAsync(text.Replace("\r\n", "\r").Replace('\n', '\r'));
+            }
+            catch (Exception ex)
+            {
+                LogPasteFailure(ex);
+            }
         }
-        LogPasteFailure(last);
     }
 
     private static void LogPasteFailure(Exception? ex)
