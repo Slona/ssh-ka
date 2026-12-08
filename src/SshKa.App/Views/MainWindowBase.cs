@@ -1457,6 +1457,10 @@ public abstract class MainWindowBase : Window
         {
             if (closed || !_states.ContainsKey(tab)) return; // вкладку уже закрыли
             // подключиться не удалось: вкладка остаётся, в ней причина и обычная подсказка «Enter / R / S»
+            // причина обязательна и в журнале: без этого неудачные попытки вообще не оставляют следов
+            // (кроме типа и текста полезны логин и способ входа: «не подключается» обычно именно про них)
+            ConnectionLog.Write(s.Host, "connect failed: " + ex.GetType().Name + ": " + ex.Message
+                + " [user=" + s.Username + ", auth=" + s.Auth + ", port=" + s.Port + "]");
             StatusText.Text = "";
             WriteStatus(terminal, Loc.F("Ошибка: {0}", ex.Message), error: true);
             MarkStopped(tab, terminal);

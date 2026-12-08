@@ -106,8 +106,9 @@ public partial class FilePanel : UserControl
     /// <summary>Появилась передача (true) или закончилась (false): на это время опрос сервера ставится на паузу.</summary>
     public event Action<bool>? BusyChanged;
 
-    /// <summary>Подключает панель к открытому SSH-соединению.</summary>
-    public async void Attach(SshShellConnection conn, SessionPoller poller)
+    /// <summary>Подключает панель к открытому SSH-соединению. poller равен null у сетевых устройств:
+    /// каталог шелла у них не отслеживается (exec-команды им не шлём).</summary>
+    public async void Attach(SshShellConnection conn, SessionPoller? poller)
     {
         // сеанс перезапущен: клиент прошлого сеанса, если уцелел, больше не годится
         await ForgetFsAsync();
@@ -127,7 +128,7 @@ public partial class FilePanel : UserControl
             }
             return fs;
         };
-        poller.CwdChanged += cwd => Dispatcher.UIThread.Post(() => OnShellCwd(cwd));
+        if (poller is not null) poller.CwdChanged += cwd => Dispatcher.UIThread.Post(() => OnShellCwd(cwd));
         await NavigateAsync(null);
     }
 

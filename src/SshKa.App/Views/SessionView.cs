@@ -108,8 +108,14 @@ public sealed class SessionView : Grid
         var shown = new HighlightingPtyConnection(conn);
         Terminal.AttachConnection(shown);
 
-        // один опросщик на сессию: каталог и редактор — всегда, показатели сервера — когда включена панель
-        var poller = _poller = new SessionPoller(conn);
+        // один опросщик на сессию: каталог и редактор — всегда, показатели сервера — когда включена панель.
+        // Сетевым устройствам (не Unix) опросщика нет: exec-команды им не шлём, их CLI не знает ни /proc, ни ps.
+        var poller = _poller = conn.IsUnixHost ? new SessionPoller(conn) : null;
+        if (poller is null)
+        {
+            Files.Attach(conn, null);
+            return;
+        }
         shown.Highlighting.AlternateScreenChanged += entered => { if (entered) poller.Poke(); };
         poller.EditorPolled += editor => OnEditorPolled(shown.Highlighting, editor);
         poller.StatsUpdated += s => Dispatcher.UIThread.Post(() =>

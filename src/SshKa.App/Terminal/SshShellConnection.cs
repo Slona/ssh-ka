@@ -1,4 +1,5 @@
 ﻿using System.Reflection;
+using System.Text.RegularExpressions;
 using Porta.Pty;
 using Renci.SshNet;
 
@@ -16,10 +17,11 @@ public sealed class SshShellConnection : IPtyConnection
     public SshShellConnection(SshClient client, int cols, int rows)
     {
         _client = client;
-        PtsBefore = SessionPoller.ListPts(client); // снимок до открытия шелла, чтобы потом найти его терминал
+        IsUnixHost = ProbeUnix(client); // до всего остального: от ответа зависит, будем ли мы вообще слать exec-команды
+        PtsBefore = IsUnixHost ? SessionPoller.ListPts(client) : []; // снимок до открытия шелла, чтобы потом найти его терминал
         _shell = client.CreateShellStream("xterm-256color", (uint)cols, (uint)rows, 0, 0, 4096);
         _host = client.ConnectionInfo.Host;
-        ConnectionLog.Write(_host, "shell opened");
+        ConnectionLog.Write(_host, "shell opened" + (IsUnixHost ? "" : " (device mode)"));
         _shell.Closed += (_, _) => Drop("shell closed by server");
         _client.ErrorOccurred += (_, e) => Drop("connection error: " + e.Exception.GetType().Name + ": " + e.Exception.Message);
 
@@ -41,6 +43,10 @@ public sealed class SshShellConnection : IPtyConnection
     /// Следит за тем, что сервер ещё отвечает. Системное keepalive само по себе не помогает: оборванный TCP-канал
     /// Windows считает живым минутами. Поэтому раз в несколько секунд просим сервер выполнить пустую команду
     /// по отдельному каналу: любой ответ (даже отказ) значит «жив», полное молчание два раза подряд — соединение мёртво.
+    /// Сетевым устройствам (коммутаторам, маршрутизаторам) exec-команды не шлём вовсе: их SSH-серверы либо не имеют
+    /// полноценного exec-канала, либо заводят под каждую команду CLI-сессию и после нескольких десятков запросов
+    /// перестают отвечать на них и рвут соединение целиком (EdgeSwitch 10X). Устройство отслеживают события
+    /// Closed/ErrorOccurred и SSH.NET keepalive, как это делает PuTTY, который никаких проверок не шлёт — и живёт.
     /// </summary>
     private async Task WatchAsync()
     {
@@ -56,6 +62,8 @@ public sealed class SshShellConnection : IPtyConnection
                     Drop("client reports not connected");
                     return;
                 }
+
+                if (!IsUnixHost) continue;
 
                 var result = await ProbeAsync();
                 if (result != Probe.Alive) ConnectionLog.Write(_host, "probe: " + result + " (silent in a row: " + silent + ")");
@@ -85,6 +93,44 @@ public sealed class SshShellConnection : IPtyConnection
     }
 
     private enum Probe { Alive, Silent, Dead }
+
+    private const string UnixProbeCommand = "cat /proc/uptime 2>/dev/null";
+    private static readonly TimeSpan UnixProbeTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Unix-хост перед нами или сетевое устройство (коммутатор, маршрутизатор, что-то с CLI вместо шелла).
+    /// На Unix /proc/uptime отвечает строкой цифр; сетевое устройство отвечает текстом CLI без цифр
+    /// (либо молчит/отклоняет exec — тогда команда падает по тайм-ауту). От ответа зависит весь стиль
+    /// работы с сессией: устройствам exec-каналы не открываем вовсе, опросчик и проверки живости не шлём.
+    /// </summary>
+    public bool IsUnixHost { get; }
+
+    /// <summary>
+    /// Определяет Unix-хост с внешним предохранителем: CommandTimeout библиотеки рассчитан на сервер,
+    /// который рано или поздно ответит, а CLI коммутатора может молчать бесконечно — тогда конструктор
+    /// висел бы вечно (симптом: строка «Подключение к…» никогда не исчезает). Поэтому весь поиск
+    /// ограничен жёстким лимитом: не уложился — считаем устройством, exec-каналы больше не открываем.
+    /// </summary>
+    private static bool ProbeUnix(SshClient client)
+    {
+        var probe = Task.Run(() => ProbeUnixCore(client));
+        return probe.Wait(TimeSpan.FromSeconds(8)) && probe.Result;
+    }
+
+    private static bool ProbeUnixCore(SshClient client)
+    {
+        try
+        {
+            using var cmd = client.CreateCommand(UnixProbeCommand);
+            cmd.CommandTimeout = UnixProbeTimeout;
+            return Regex.IsMatch(cmd.Execute(), @"^\d+", RegexOptions.Multiline); // uptime начинается с цифр
+        }
+        catch
+        {
+            // exec отклонён, завис (тайм-аут) или соединение закрылось: считаем устройством — это безопаснее
+            return false;
+        }
+    }
 
     private bool _responsive = true;
 
